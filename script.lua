@@ -1,21 +1,15 @@
 --[[
-	DJ Hub - Overload v4 (Luau / Roblox Lua)
+	DJ Hub - Overload v3 (Luau / Roblox Lua)
 	Put this in a LocalScript inside StarterPlayer > StarterPlayerScripts
 	Open/close: RightShift, the X, or the small "DJ" button.
-	Fly on/off: G     Aim on/off: H     (change in Settings)
+	Fly on/off hotkey: G, Aim on/off hotkey: H  (change in Settings)
+	Aim: hold right mouse to lock onto the target part (or turn Hold off for always-on)
 
 	Tabs
-	  Scripts  - fly to a player or to animals, follow modes, orbit, noclip
-	  Visuals  - ESP with adjustable max distance and animal type
-	  Aim      - head tracking, lead/prediction, aim at selected animals
-	  Settings - speeds, hotkeys, animal name source
-
-	Animals (Scripts tab > Groups):
-	  Animals = what each player is (read from the player's Animal/Species/Creature
-	            attribute or value, then team name, then character name)
-	  Teams   = the game's Teams
-	  NPCs    = animal models standing in the world, grouped by name
-	  Click one or more to select them (or "All"). Fly and Aim then use them.
+	  Scripts  - fly to a player or a group, follow modes, orbit, noclip
+	  Visuals  - ESP with adjustable max distance
+	  Aim      - head tracking: closest player / closest to crosshair / lowest HP / selected
+	  Settings - custom speed, hotkeys, stop everything
 ]]
 
 local Players = game:GetService("Players")
@@ -32,24 +26,22 @@ local playerGui = player:WaitForChild("PlayerGui")
 local state = {
 	-- fly / target
 	flyEnabled = false,
-	speed = 60,
-	height = 8,
+	speed = 60,            -- studs per second
+	height = 8,            -- hover height above the target
 	followMode = "Above",  -- "Above", "Behind", "Orbit"
 	orbitRadius = 12,
-	orbitSpeed = 1.5,
+	orbitSpeed = 1.5,      -- radians per second
 	behindDistance = 10,
 	lookAtTarget = true,
 	autoRetarget = true,
 	ignoreFriends = false,
 	mode = "player",       -- "player" or "group"
 	targetPlayer = nil,
-	selectedGroups = {},   -- set of "Source:Name" keys, e.g. "Animals:Cat"
-	groupSource = "Animals", -- "Animals", "Teams", "NPCs"
+	targetTeam = nil,
 	lockedMember = nil,
 	startCFrame = nil,
 	returning = false,
 	searchText = "",
-	speciesKey = "",       -- optional exact attribute/value name that holds the animal
 	-- misc
 	noclip = false,
 	-- esp
@@ -57,27 +49,24 @@ local state = {
 	espNames = true,
 	espDistance = true,
 	espHealth = true,
-	espSpecies = true,
 	espTeamColors = true,
 	espMaxDist = 1000,
 	-- keys
 	menuKey = Enum.KeyCode.RightShift,
 	flyKey = Enum.KeyCode.G,
 	aimKey = Enum.KeyCode.H,
-	-- aim
+	-- aim / head tracking
 	aimEnabled = false,
-	aimHold = true,
+	aimHold = true,            -- only aim while right mouse is held
 	aimTargetMode = "Crosshair", -- "Crosshair", "Closest", "LowHP", "Selected"
-	aimPart = "Head",
-	aimSmooth = 0.3,
-	aimFOV = 200,
+	aimPart = "Head",          -- "Head" or "Torso"
+	aimSmooth = 0.3,           -- 1 = instant snap, lower = smoother
+	aimFOV = 200,              -- pixel radius around your cursor/crosshair
 	aimMaxDist = 1000,
-	aimPrediction = 0.15,   -- seconds to lead a moving target
-	aimProjSpeed = 0,       -- studs/sec of your projectile (0 = off)
+	aimPrediction = 0,         -- seconds to lead a moving target
 	aimShowFOV = true,
 	aimWallCheck = true,
 	aimTeamCheck = false,
-	aimOnlySelected = false,
 }
 
 local SPEEDS = { Slow = 25, Medium = 60, Fast = 150 }
@@ -143,7 +132,6 @@ end
 local function numberBox(parent, name, initial, minV, maxV, pos, size, callback)
 	local holder = make("Frame", { Position = pos, Size = size, BackgroundTransparency = 1 }, parent)
 	label(holder, name, UDim2.new(0, 0, 0, 0), UDim2.new(0.6, 0, 1, 0), 13)
-	local last = initial
 	local box = make("TextBox", {
 		Text = tostring(initial), Position = UDim2.new(0.6, 0, 0, 0), Size = UDim2.new(0.4, 0, 1, 0),
 		BackgroundColor3 = PANEL, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham,
@@ -154,10 +142,11 @@ local function numberBox(parent, name, initial, minV, maxV, pos, size, callback)
 		local n = tonumber(box.Text)
 		if n then
 			n = math.clamp(n, minV, maxV)
-			last = n
 			callback(n)
+			box.Text = tostring(n)
+		else
+			box.Text = tostring(initial)
 		end
-		box.Text = tostring(last)
 	end)
 	return box
 end
@@ -182,7 +171,7 @@ local titleBar = make("Frame", {
 	Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = PANEL, BorderSizePixel = 0,
 }, main)
 corner(titleBar, 12)
-label(titleBar, "  DJ Hub  -  Overload v4", UDim2.new(0, 0, 0, 0), UDim2.new(1, -40, 1, 0), 16).Font = Enum.Font.GothamBold
+label(titleBar, "  DJ Hub  -  Overload v3", UDim2.new(0, 0, 0, 0), UDim2.new(1, -40, 1, 0), 16).Font = Enum.Font.GothamBold
 
 local closeBtn = button(titleBar, "X", UDim2.new(1, -34, 0, 4), UDim2.fromOffset(28, 28))
 closeBtn.BackgroundColor3 = Color3.fromRGB(200, 50, 90)
@@ -256,38 +245,21 @@ local aimPage = newTab("Aim", 3)
 local settingsPage = newTab("Settings", 4)
 
 ------------------------------------------------------------------
--- ENTITY HELPERS (an "entity" is a Player or an NPC Model)
+-- CHARACTER / PLAYER HELPERS
 ------------------------------------------------------------------
-local function isPlayer(e)
-	return typeof(e) == "Instance" and e:IsA("Player")
+local function getHRP(plr)
+	local char = plr and plr.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
 end
 
-local function charOf(e)
-	if typeof(e) ~= "Instance" then return nil end
-	if e:IsA("Player") then return e.Character end
-	return e
+local function isAlive(plr)
+	local char = plr and plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0 and getHRP(plr) ~= nil
 end
 
-local function getHRP(e)
-	local char = charOf(e)
-	if not char then return nil end
-	return char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart or char:FindFirstChildWhichIsA("BasePart")
-end
-
-local function isAlive(e)
-	local char = charOf(e)
-	if not char or not char.Parent then return false end
-	local hum = char:FindFirstChildOfClass("Humanoid")
-	if hum and hum.Health <= 0 then return false end
-	return getHRP(e) ~= nil
-end
-
-local function nameOf(e)
-	return isPlayer(e) and e.DisplayName or e.Name
-end
-
-local function distanceTo(e)
-	local a, b = getHRP(player), getHRP(e)
+local function distanceTo(plr)
+	local a, b = getHRP(player), getHRP(plr)
 	if a and b then return (a.Position - b.Position).Magnitude end
 	return math.huge
 end
@@ -304,214 +276,27 @@ end
 for _, p in ipairs(Players:GetPlayers()) do cacheFriend(p) end
 Players.PlayerAdded:Connect(cacheFriend)
 
-local function validTarget(e)
-	if e == nil or e == player or not isAlive(e) then return false end
-	if state.ignoreFriends and isPlayer(e) and friendCache[e] then return false end
+local function validTarget(plr)
+	if plr == player or not isAlive(plr) then return false end
+	if state.ignoreFriends and friendCache[plr] then return false end
 	return true
 end
 
-local function nearestOf(list)
+local function nearestPlayer(list)
 	local best, bestDist
-	for _, e in ipairs(list) do
-		if validTarget(e) then
-			local d = distanceTo(e)
-			if not bestDist or d < bestDist then best, bestDist = e, d end
+	for _, p in ipairs(list) do
+		if validTarget(p) then
+			local d = distanceTo(p)
+			if not bestDist or d < bestDist then best, bestDist = p, d end
 		end
 	end
 	return best
 end
 
 ------------------------------------------------------------------
--- ANIMALS / GROUPS
-------------------------------------------------------------------
-local SPECIES_WORDS = { "animal", "species", "creature", "pet", "morph", "form", "race", "class", "type", "skin", "character", "role" }
-
-local function wordPriority(name)
-	local l = name:lower()
-	for i, w in ipairs(SPECIES_WORDS) do
-		if l:find(w, 1, true) then return i end
-	end
-	return nil
-end
-
--- looks through attributes and StringValues (one folder deep, e.g. leaderstats/Data)
-local function readSpeciesFrom(inst)
-	if state.speciesKey ~= "" then
-		local a = inst:GetAttribute(state.speciesKey)
-		if a ~= nil then return tostring(a) end
-		local c = inst:FindFirstChild(state.speciesKey, true)
-		if c and c:IsA("ValueBase") then return tostring(c.Value) end
-		return nil
-	end
-
-	local bestVal, bestP
-	local function consider(name, val)
-		if type(val) == "string" and val ~= "" then
-			local p = wordPriority(name)
-			if p and (not bestP or p < bestP) then bestVal, bestP = val, p end
-		end
-	end
-	for n, v in pairs(inst:GetAttributes()) do consider(n, v) end
-	for _, c in ipairs(inst:GetChildren()) do
-		if c:IsA("StringValue") then
-			consider(c.Name, c.Value)
-		elseif c:IsA("Folder") or c:IsA("Configuration") then
-			for _, d in ipairs(c:GetChildren()) do
-				if d:IsA("StringValue") then consider(d.Name, d.Value) end
-			end
-		end
-	end
-	return bestVal
-end
-
-local function detectSpecies(plr)
-	local s = readSpeciesFrom(plr)
-	if not s and plr.Character then s = readSpeciesFrom(plr.Character) end
-	if s then return s end
-	if state.speciesKey == "" then
-		if plr.Team then return plr.Team.Name end
-		local char = plr.Character
-		if char and char.Name ~= plr.Name and char.Name ~= plr.DisplayName then return char.Name end
-	end
-	return nil
-end
-
-local speciesCache = {}
-local function refreshSpecies()
-	for _, p in ipairs(Players:GetPlayers()) do
-		local ok, s = pcall(detectSpecies, p)
-		speciesCache[p] = (ok and s) or "Unknown"
-	end
-end
-refreshSpecies()
-Players.PlayerRemoving:Connect(function(p) speciesCache[p] = nil end)
-
--- NPC animals standing in the world, grouped by model name
-local npcByName = {}
-local function refreshNPCs()
-	local found = {}
-	for _, inst in ipairs(workspace:GetDescendants()) do
-		if inst:IsA("Model")
-			and (inst:FindFirstChildOfClass("Humanoid") or inst:FindFirstChildOfClass("AnimationController")) then
-			local skip = Players:GetPlayerFromCharacter(inst) ~= nil
-			if not skip then
-				local anc = inst:FindFirstAncestorOfClass("Model")
-				if anc and (Players:GetPlayerFromCharacter(anc) or anc:FindFirstChildOfClass("Humanoid")) then
-					skip = true
-				end
-			end
-			if not skip then
-				found[inst.Name] = found[inst.Name] or {}
-				table.insert(found[inst.Name], inst)
-			end
-		end
-	end
-	npcByName = found
-end
-
-local function keyOf(source, name) return source .. ":" .. name end
-local function parseKey(key) return key:match("^(%a+):(.+)$") end
-
-local function selectedCount()
-	local n = 0
-	for _ in pairs(state.selectedGroups) do n += 1 end
-	return n
-end
-
-local function needNPCs()
-	if state.groupSource == "NPCs" then return true end
-	for key in pairs(state.selectedGroups) do
-		if key:sub(1, 5) == "NPCs:" then return true end
-	end
-	return false
-end
-task.spawn(function()
-	while task.wait(3) do
-		if needNPCs() then pcall(refreshNPCs) end
-	end
-end)
-task.spawn(function()
-	while task.wait(1) do refreshSpecies() end
-end)
-
--- list of {name, count} for one source
-local function catalog(source)
-	local counts = {}
-	if source == "Teams" then
-		for _, t in ipairs(Teams:GetTeams()) do
-			local n = 0
-			for _, p in ipairs(t:GetPlayers()) do if p ~= player then n += 1 end end
-			counts[t.Name] = n
-		end
-	elseif source == "Animals" then
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p ~= player then
-				local s = speciesCache[p] or "Unknown"
-				counts[s] = (counts[s] or 0) + 1
-			end
-		end
-	else
-		for n, list in pairs(npcByName) do counts[n] = #list end
-	end
-	local arr = {}
-	for n, c in pairs(counts) do table.insert(arr, { name = n, count = c }) end
-	table.sort(arr, function(a, b) return a.name:lower() < b.name:lower() end)
-	return arr
-end
-
-local function membersOf(source, name, out, seen)
-	local function add(e)
-		if not seen[e] then
-			seen[e] = true
-			table.insert(out, e)
-		end
-	end
-	if source == "Teams" then
-		local t = Teams:FindFirstChild(name)
-		if t then
-			for _, p in ipairs(t:GetPlayers()) do add(p) end
-		end
-	elseif source == "Animals" then
-		for _, p in ipairs(Players:GetPlayers()) do
-			if (speciesCache[p] or "Unknown") == name then add(p) end
-		end
-	else
-		for _, m in ipairs(npcByName[name] or {}) do add(m) end
-	end
-end
-
--- everything in the selected groups (cached for a moment so it is cheap per frame)
-local memberCache = { t = 0, list = {} }
-local function invalidateMembers() memberCache.t = 0 end
-local function getGroupMembers()
-	local now = os.clock()
-	if now - memberCache.t < 0.25 then return memberCache.list end
-	local out, seen = {}, {}
-	for key in pairs(state.selectedGroups) do
-		local source, name = parseKey(key)
-		if source then membersOf(source, name, out, seen) end
-	end
-	local valid = {}
-	for _, e in ipairs(out) do
-		if validTarget(e) then table.insert(valid, e) end
-	end
-	memberCache.t, memberCache.list = now, valid
-	return valid
-end
-
-local function selectedNames()
-	local names = {}
-	for key in pairs(state.selectedGroups) do
-		local _, n = parseKey(key)
-		if n then table.insert(names, n) end
-	end
-	table.sort(names)
-	return names
-end
-
-------------------------------------------------------------------
 -- SCRIPTS TAB
 ------------------------------------------------------------------
+-- left: scrolling controls
 local controls = make("ScrollingFrame", {
 	Size = UDim2.new(0, 250, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0,
 	ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 0),
@@ -529,16 +314,12 @@ statusLabel.TextWrapped = true
 local function updateStatus()
 	local text = "Target: none"
 	if state.mode == "player" and state.targetPlayer then
-		text = "Target: " .. nameOf(state.targetPlayer)
-	elseif state.mode == "group" and selectedCount() > 0 then
-		local names = selectedNames()
-		local shown = table.concat(names, ", ", 1, math.min(#names, 3))
-		if #names > 3 then shown ..= " +" .. (#names - 3) end
-		text = "Animals: " .. shown
+		text = "Target: " .. state.targetPlayer.DisplayName
+	elseif state.mode == "group" and state.targetTeam then
 		if state.lockedMember then
-			text ..= " > " .. nameOf(state.lockedMember)
+			text = "Group: " .. state.targetTeam.Name .. " > " .. state.lockedMember.DisplayName
 		else
-			text ..= " (nearest)"
+			text = "Group: " .. state.targetTeam.Name .. " (nearest)"
 		end
 	end
 	statusLabel.Text = text
@@ -549,10 +330,11 @@ local flyBtn, setFly = toggle(controls, "Fly to target", POS, ROW, false, functi
 	if v then
 		state.returning = false
 		local hrp = getHRP(player)
-		if hrp then state.startCFrame = hrp.CFrame end
+		if hrp then state.startCFrame = hrp.CFrame end -- remember where you started
 	end
 end)
 
+-- speed presets
 label(controls, "Speed", POS, UDim2.new(1, -8, 0, 16), 13)
 local speedRow = make("Frame", { Size = UDim2.new(1, -8, 0, 28), BackgroundTransparency = 1 }, controls)
 local speedButtons = {}
@@ -569,6 +351,7 @@ for idx, name in ipairs({ "Slow", "Medium", "Fast" }) do
 end
 refreshSpeedButtons()
 
+-- follow mode
 label(controls, "Follow mode", POS, UDim2.new(1, -8, 0, 16), 13)
 local modeRow = make("Frame", { Size = UDim2.new(1, -8, 0, 28), BackgroundTransparency = 1 }, controls)
 local modeButtons = {}
@@ -595,28 +378,31 @@ toggle(controls, "Auto retarget", POS, ROW, state.autoRetarget, function(v) stat
 toggle(controls, "Ignore friends", POS, ROW, state.ignoreFriends, function(v) state.ignoreFriends = v end)
 toggle(controls, "Noclip", POS, ROW, false, function(v) state.noclip = v end)
 
-local refreshPlayers, refreshGroups -- defined with the lists below
-
 button(controls, "Target nearest player", POS, ROW, function()
-	local p = nearestOf(Players:GetPlayers())
+	local p = nearestPlayer(Players:GetPlayers())
 	if p then
-		state.mode, state.targetPlayer, state.selectedGroups, state.lockedMember = "player", p, {}, nil
-		invalidateMembers()
+		state.mode, state.targetPlayer, state.targetTeam, state.lockedMember = "player", p, nil, nil
 		updateStatus()
-		refreshPlayers()
-		refreshGroups()
 	end
 end)
 
+-- group member cycling
 local cycleRow = make("Frame", { Size = UDim2.new(1, -8, 0, 28), BackgroundTransparency = 1 }, controls)
+local function groupMembers()
+	local members = {}
+	if state.targetTeam then
+		for _, p in ipairs(state.targetTeam:GetPlayers()) do
+			if validTarget(p) then table.insert(members, p) end
+		end
+	end
+	return members
+end
 local function cycleMember(dir)
-	if state.mode ~= "group" then return end
-	local members = getGroupMembers()
+	if state.mode ~= "group" or not state.targetTeam then return end
+	local members = groupMembers()
 	if #members == 0 then return end
 	local idx = 0
-	for k, e in ipairs(members) do
-		if e == state.lockedMember then idx = k end
-	end
+	for k, p in ipairs(members) do if p == state.lockedMember then idx = k end end
 	local nextIdx = ((idx - 1 + dir) % #members) + 1
 	state.lockedMember = members[nextIdx]
 	updateStatus()
@@ -636,20 +422,17 @@ button(controls, "Return to start spot", POS, ROW, function()
 end)
 
 button(controls, "Clear target", POS, ROW, function()
-	state.targetPlayer, state.selectedGroups, state.lockedMember = nil, {}, nil
-	invalidateMembers()
+	state.targetPlayer, state.targetTeam, state.lockedMember = nil, nil, nil
 	updateStatus()
-	refreshPlayers()
-	refreshGroups()
 end)
 
--- right side: players / groups lists
+-- right: search + player / group lists
 local listArea = make("Frame", {
 	Position = UDim2.new(0, 258, 0, 0), Size = UDim2.new(1, -258, 1, 0), BackgroundTransparency = 1,
 }, scriptsPage)
 
 local playersTabBtn = button(listArea, "Players", UDim2.new(0, 0, 0, 0), UDim2.new(0.5, -3, 0, 28))
-local groupsTabBtn = button(listArea, "Animals", UDim2.new(0.5, 3, 0, 0), UDim2.new(0.5, -3, 0, 28))
+local groupsTabBtn = button(listArea, "Groups", UDim2.new(0.5, 3, 0, 0), UDim2.new(0.5, -3, 0, 28))
 
 local searchBox = make("TextBox", {
 	PlaceholderText = "Search players...", Text = "", Position = UDim2.new(0, 0, 0, 34),
@@ -658,16 +441,6 @@ local searchBox = make("TextBox", {
 	ClearTextOnFocus = false,
 }, listArea)
 corner(searchBox, 6)
-
-local sourceRow = make("Frame", {
-	Position = UDim2.new(0, 0, 0, 34), Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, Visible = false,
-}, listArea)
-local sourceBtns = {}
-local function refreshSourceButtons()
-	for n, b in pairs(sourceBtns) do
-		b.BackgroundColor3 = (state.groupSource == n) and ACCENT or PANEL
-	end
-end
 
 local function newList()
 	local l = make("ScrollingFrame", {
@@ -686,173 +459,94 @@ local function showList(which)
 	playerList.Visible = (which == "player")
 	groupList.Visible = (which == "group")
 	searchBox.Visible = (which == "player")
-	sourceRow.Visible = (which == "group")
 	playersTabBtn.BackgroundColor3 = (which == "player") and ACCENT or PANEL
 	groupsTabBtn.BackgroundColor3 = (which == "group") and ACCENT or PANEL
 end
 playersTabBtn.MouseButton1Click:Connect(function() showList("player") end)
-groupsTabBtn.MouseButton1Click:Connect(function()
-	showList("group")
-	if needNPCs() then
-		task.spawn(function()
-			pcall(refreshNPCs)
-			refreshGroups()
-		end)
-	end
-end)
+groupsTabBtn.MouseButton1Click:Connect(function() showList("group") end)
+showList("player")
 
 local function clearList(list)
 	for _, c in ipairs(list:GetChildren()) do
-		if c:IsA("GuiObject") then c:Destroy() end
+		if c:IsA("TextButton") then c:Destroy() end
 	end
 end
 
-local function onGroupsChanged()
-	if selectedCount() > 0 then
-		state.mode = "group"
-		state.targetPlayer = nil
-	elseif state.mode == "group" then
-		state.mode = "player"
-	end
-	state.lockedMember = nil
-	invalidateMembers()
-	updateStatus()
-	refreshGroups()
-	refreshPlayers()
-end
+local refreshPlayers, refreshGroups
 
 function refreshPlayers()
 	clearList(playerList)
 	local entries = {}
-	local q = state.searchText:lower()
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= player then
+			local q = state.searchText:lower()
 			if q == "" or p.Name:lower():find(q, 1, true) or p.DisplayName:lower():find(q, 1, true) then
 				table.insert(entries, p)
 			end
 		end
 	end
-	table.sort(entries, function(a, b) return distanceTo(a) < distanceTo(b) end)
+	table.sort(entries, function(a, b) return distanceTo(a) < distanceTo(b) end) -- closest first
 
 	for _, p in ipairs(entries) do
 		local d = distanceTo(p)
 		local dText = (d == math.huge) and "?" or tostring(math.floor(d))
 		local friendTag = friendCache[p] and " [friend]" or ""
 		local b = make("TextButton", {
-			Text = p.DisplayName .. " (" .. (speciesCache[p] or "?") .. ")" .. friendTag .. " - " .. dText,
+			Text = p.DisplayName .. friendTag .. "  -  " .. dText .. " studs",
 			Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = BG,
-			TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham, TextSize = 12,
+			TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham, TextSize = 13,
 			TextTruncate = Enum.TextTruncate.AtEnd,
 		}, playerList)
 		corner(b, 6)
 		if state.targetPlayer == p then b.BackgroundColor3 = ACCENT end
 		b.MouseButton1Click:Connect(function()
-			state.mode, state.targetPlayer, state.selectedGroups, state.lockedMember = "player", p, {}, nil
-			invalidateMembers()
+			state.mode, state.targetPlayer, state.targetTeam, state.lockedMember = "player", p, nil, nil
 			updateStatus()
 			refreshPlayers()
-			refreshGroups()
 		end)
 	end
 end
 
 function refreshGroups()
 	clearList(groupList)
-	local source = state.groupSource
-	local arr = catalog(source)
-
-	if #arr == 0 then
-		local hint = ({
-			Animals = "No animals found. If your animals are stored under a custom name, type it in Settings.",
-			Teams = "No teams in this game.",
-			NPCs = "No NPC animals found in the world.",
-		})[source]
-		local l = make("TextLabel", {
-			Text = hint, Size = UDim2.new(1, -4, 0, 60), BackgroundTransparency = 1,
-			TextColor3 = Color3.fromRGB(190, 170, 215), Font = Enum.Font.Gotham, TextSize = 12,
-			TextWrapped = true,
+	local teams = Teams:GetTeams()
+	if #teams == 0 then
+		make("TextLabel", {
+			Text = "No groups/teams in this game", Size = UDim2.new(1, -4, 0, 28),
+			BackgroundTransparency = 1, TextColor3 = Color3.fromRGB(180, 180, 180),
+			Font = Enum.Font.Gotham, TextSize = 13,
 		}, groupList)
 		return
 	end
-
-	local allSelected = true
-	for _, g in ipairs(arr) do
-		if not state.selectedGroups[keyOf(source, g.name)] then allSelected = false end
-	end
-
-	local allBtn = make("TextButton", {
-		Text = "* All " .. source:lower() .. " (" .. #arr .. ")",
-		Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = allSelected and ACCENT or BG,
-		TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 13,
-	}, groupList)
-	corner(allBtn, 6)
-	allBtn.MouseButton1Click:Connect(function()
-		for _, g in ipairs(arr) do
-			state.selectedGroups[keyOf(source, g.name)] = (not allSelected) or nil
-		end
-		onGroupsChanged()
-	end)
-
-	for _, g in ipairs(arr) do
-		local key = keyOf(source, g.name)
-		local selected = state.selectedGroups[key] == true
+	for _, t in ipairs(teams) do
 		local b = make("TextButton", {
-			Text = g.name .. "  (" .. g.count .. ")",
-			Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = selected and ACCENT or BG,
-			TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamMedium, TextSize = 13,
-			TextTruncate = Enum.TextTruncate.AtEnd,
+			Text = t.Name .. "  (" .. #t:GetPlayers() .. ")",
+			Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = BG,
+			TextColor3 = t.TeamColor.Color, Font = Enum.Font.GothamMedium, TextSize = 13,
 		}, groupList)
 		corner(b, 6)
+		if state.targetTeam == t then b.BackgroundColor3 = ACCENT end
 		b.MouseButton1Click:Connect(function()
-			if state.selectedGroups[key] then
-				state.selectedGroups[key] = nil
-			else
-				state.selectedGroups[key] = true
-			end
-			onGroupsChanged()
+			state.mode, state.targetTeam, state.targetPlayer, state.lockedMember = "group", t, nil, nil
+			updateStatus()
+			refreshGroups()
 		end)
 	end
 end
-
-for i, n in ipairs({ "Animals", "Teams", "NPCs" }) do
-	sourceBtns[n] = button(sourceRow, n, UDim2.new((i - 1) / 3, 0, 0, 0), UDim2.new(1 / 3, -3, 1, 0), function()
-		state.groupSource = n
-		refreshSourceButtons()
-		if n == "NPCs" then
-			task.spawn(function()
-				pcall(refreshNPCs)
-				refreshGroups()
-			end)
-		end
-		refreshGroups()
-	end)
-end
-refreshSourceButtons()
-showList("player")
 
 searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 	state.searchText = searchBox.Text
 	refreshPlayers()
 end)
-Players.PlayerAdded:Connect(function()
-	task.defer(refreshPlayers)
-	task.defer(refreshGroups)
-end)
+Players.PlayerAdded:Connect(function() task.defer(refreshPlayers); task.defer(refreshGroups) end)
 Players.PlayerRemoving:Connect(function(p)
-	if state.targetPlayer == p then
-		state.targetPlayer = nil
-		updateStatus()
-	end
-	invalidateMembers()
+	if state.targetPlayer == p then state.targetPlayer = nil; updateStatus() end
 	task.defer(refreshPlayers)
 	task.defer(refreshGroups)
 end)
 task.spawn(function()
 	while task.wait(2) do
-		if main.Visible then
-			refreshPlayers()
-			refreshGroups()
-		end
+		if main.Visible then refreshPlayers(); refreshGroups() end
 	end
 end)
 refreshPlayers()
@@ -865,7 +559,8 @@ local function resolveTarget()
 	if state.mode == "player" then
 		if validTarget(state.targetPlayer) then return state.targetPlayer end
 		if state.autoRetarget and state.targetPlayer then
-			local p = nearestOf(Players:GetPlayers())
+			-- target died / left: hop to whoever is closest
+			local p = nearestPlayer(Players:GetPlayers())
 			if p then
 				state.targetPlayer = p
 				updateStatus()
@@ -874,17 +569,13 @@ local function resolveTarget()
 		end
 		return nil
 	end
-
-	if state.mode == "group" then
-		local list = getGroupMembers()
+	if state.mode == "group" and state.targetTeam then
 		local locked = state.lockedMember
-		if locked and validTarget(locked) then
-			for _, e in ipairs(list) do
-				if e == locked then return locked end
-			end
+		if locked and locked.Team == state.targetTeam and validTarget(locked) then
+			return locked
 		end
 		state.lockedMember = nil
-		return nearestOf(list)
+		return nearestPlayer(state.targetTeam:GetPlayers())
 	end
 	return nil
 end
@@ -920,6 +611,7 @@ RunService.Heartbeat:Connect(function(dt)
 	local myHRP = getHRP(player)
 	if not myHRP then return end
 
+	-- flying back to where you started (always a slow glide at your chosen speed)
 	if state.returning and state.startCFrame then
 		if moveToward(myHRP, state.startCFrame.Position, dt) then
 			state.returning = false
@@ -932,7 +624,6 @@ RunService.Heartbeat:Connect(function(dt)
 	if not target then return end
 
 	local tHRP = getHRP(target)
-	if not tHRP then return end
 	local tpos = tHRP.Position
 	local goal
 
@@ -992,7 +683,7 @@ local function applyESP(plr)
 	}, char)
 
 	local bb = make("BillboardGui", {
-		Adornee = head, Size = UDim2.fromOffset(240, 30), StudsOffset = Vector3.new(0, 2.5, 0),
+		Adornee = head, Size = UDim2.fromOffset(200, 30), StudsOffset = Vector3.new(0, 2.5, 0),
 		AlwaysOnTop = true,
 	}, char)
 	local lbl = make("TextLabel", {
@@ -1038,9 +729,6 @@ RunService.RenderStepped:Connect(function()
 			o.billboard.Enabled = inRange and state.espNames
 			if inRange then
 				local text = plr.DisplayName
-				if state.espSpecies then
-					text ..= " (" .. (speciesCache[plr] or "?") .. ")"
-				end
 				if state.espDistance then text ..= " [" .. math.floor(dist) .. "]" end
 				if state.espHealth then
 					local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
@@ -1057,10 +745,9 @@ toggle(visualsPage, "Player ESP", UDim2.new(0, 0, 0, 0), UDim2.fromOffset(240, 3
 	reapplyAllESP()
 end)
 toggle(visualsPage, "Names", UDim2.new(0, 0, 0, 36), UDim2.fromOffset(240, 30), state.espNames, function(v) state.espNames = v end)
-toggle(visualsPage, "Animal type", UDim2.new(0, 0, 0, 72), UDim2.fromOffset(240, 30), state.espSpecies, function(v) state.espSpecies = v end)
-toggle(visualsPage, "Distance", UDim2.new(0, 0, 0, 108), UDim2.fromOffset(240, 30), state.espDistance, function(v) state.espDistance = v end)
-toggle(visualsPage, "Health", UDim2.new(0, 0, 0, 144), UDim2.fromOffset(240, 30), state.espHealth, function(v) state.espHealth = v end)
-toggle(visualsPage, "Team colours", UDim2.new(0, 0, 0, 180), UDim2.fromOffset(240, 30), state.espTeamColors, function(v)
+toggle(visualsPage, "Distance", UDim2.new(0, 0, 0, 72), UDim2.fromOffset(240, 30), state.espDistance, function(v) state.espDistance = v end)
+toggle(visualsPage, "Health", UDim2.new(0, 0, 0, 108), UDim2.fromOffset(240, 30), state.espHealth, function(v) state.espHealth = v end)
+toggle(visualsPage, "Team colours", UDim2.new(0, 0, 0, 144), UDim2.fromOffset(240, 30), state.espTeamColors, function(v)
 	state.espTeamColors = v
 	reapplyAllESP()
 end)
@@ -1096,6 +783,7 @@ UIS.InputEnded:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then aimHeld = false end
 end)
 
+-- FOV circle that follows your cursor
 local fovCircle = make("Frame", {
 	AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1,
 	Size = UDim2.fromOffset(state.aimFOV * 2, state.aimFOV * 2), Visible = false,
@@ -1103,6 +791,7 @@ local fovCircle = make("Frame", {
 make("UICorner", { CornerRadius = UDim.new(0.5, 0) }, fovCircle)
 make("UIStroke", { Color = ACCENT, Thickness = 1.5 }, fovCircle)
 
+-- controls (left) + status (right)
 local aimControls = make("ScrollingFrame", {
 	Size = UDim2.new(0, 330, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0,
 	ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 0),
@@ -1114,8 +803,8 @@ local aimStatus = label(aimPage, "Aim: off", UDim2.new(0, 345, 0, 0), UDim2.new(
 aimStatus.TextColor3 = ACCENT
 aimStatus.TextWrapped = true
 local aimHelp = label(aimPage,
-	"Crosshair = closest to your cursor inside the circle.\nClosest = nearest in studs.\nLow HP = weakest.\nSelected = the player or animals picked on the Scripts tab.\n\nLead target: sec of travel time to aim ahead. Projectile speed: leads by distance (0 = off).",
-	UDim2.new(0, 345, 0, 50), UDim2.new(1, -345, 0, 190), 12)
+	"Crosshair = closest to your cursor inside the circle.\nClosest = nearest player in studs.\nLow HP = weakest player.\nSelected = the player/group picked on the Scripts tab.",
+	UDim2.new(0, 345, 0, 50), UDim2.new(1, -345, 0, 120), 12)
 aimHelp.TextWrapped = true
 aimHelp.TextYAlignment = Enum.TextYAlignment.Top
 aimHelp.TextColor3 = Color3.fromRGB(190, 170, 215)
@@ -1152,39 +841,30 @@ local AROW = UDim2.new(1, -8, 0, 28)
 numberBox(aimControls, "Smoothness (1=snap)", state.aimSmooth, 0.02, 1, POS, AROW, function(n) state.aimSmooth = n end)
 numberBox(aimControls, "FOV radius (px)", state.aimFOV, 20, 1500, POS, AROW, function(n) state.aimFOV = n end)
 numberBox(aimControls, "Max distance", state.aimMaxDist, 10, 100000, POS, AROW, function(n) state.aimMaxDist = n end)
-numberBox(aimControls, "Lead target (sec)", state.aimPrediction, 0, 2, POS, AROW, function(n) state.aimPrediction = n end)
-numberBox(aimControls, "Projectile speed", state.aimProjSpeed, 0, 10000, POS, AROW, function(n) state.aimProjSpeed = n end)
+numberBox(aimControls, "Lead target (sec)", state.aimPrediction, 0, 1, POS, AROW, function(n) state.aimPrediction = n end)
 
 toggle(aimControls, "Show FOV circle", POS, ROW, state.aimShowFOV, function(v) state.aimShowFOV = v end)
 toggle(aimControls, "Wall check", POS, ROW, state.aimWallCheck, function(v) state.aimWallCheck = v end)
 toggle(aimControls, "Skip teammates", POS, ROW, state.aimTeamCheck, function(v) state.aimTeamCheck = v end)
-toggle(aimControls, "Only selected animals", POS, ROW, state.aimOnlySelected, function(v) state.aimOnlySelected = v end)
 
-local function getAimPart(e)
-	local char = charOf(e)
+local function getAimPart(plr)
+	local char = plr.Character
 	if not char then return nil end
 	if state.aimPart == "Head" then
-		return char:FindFirstChild("Head") or getHRP(e)
+		return char:FindFirstChild("Head") or getHRP(plr)
 	end
-	return char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or getHRP(e)
+	return char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or getHRP(plr)
 end
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
-local function canSee(part, e)
+local function canSee(part, plr)
 	if not state.aimWallCheck then return true end
 	rayParams.FilterDescendantsInstances = { player.Character }
 	local origin = camera.CFrame.Position
 	local result = workspace:Raycast(origin, part.Position - origin, rayParams)
-	return result == nil or result.Instance:IsDescendantOf(charOf(e))
-end
-
-local function aimCandidates()
-	if state.aimOnlySelected and selectedCount() > 0 then
-		return getGroupMembers()
-	end
-	return Players:GetPlayers()
+	return result == nil or result.Instance:IsDescendantOf(plr.Character)
 end
 
 local function getAimTarget()
@@ -1201,10 +881,10 @@ local function getAimTarget()
 	local camPos = camera.CFrame.Position
 	local best, bestPart, bestScore
 
-	for _, e in ipairs(aimCandidates()) do
-		local skipTeam = state.aimTeamCheck and isPlayer(e) and e.Team ~= nil and e.Team == player.Team
-		if validTarget(e) and not skipTeam then
-			local part = getAimPart(e)
+	for _, p in ipairs(Players:GetPlayers()) do
+		local skipTeam = state.aimTeamCheck and p.Team ~= nil and p.Team == player.Team
+		if validTarget(p) and not skipTeam then
+			local part = getAimPart(p)
 			if part then
 				local dist = (part.Position - camPos).Magnitude
 				if dist <= state.aimMaxDist then
@@ -1216,47 +896,17 @@ local function getAimTarget()
 					elseif state.aimTargetMode == "Closest" then
 						score = dist
 					else -- LowHP
-						local hum = charOf(e):FindFirstChildOfClass("Humanoid")
+						local hum = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
 						score = hum and hum.Health or math.huge
 					end
-					if score and (not bestScore or score < bestScore) and canSee(part, e) then
-						best, bestPart, bestScore = e, part, score
+					if score and (not bestScore or score < bestScore) and canSee(part, p) then
+						best, bestPart, bestScore = p, part, score
 					end
 				end
 			end
 		end
 	end
 	return best, bestPart
-end
-
--- Velocity tracking for the lead. Other players' positions only update a few times a
--- second, so a per-frame difference reads as zero most frames. Instead the velocity
--- is measured over the last ~0.3 seconds of samples.
-local tracks = setmetatable({}, { __mode = "k" })
-
-local function sampleTrack(e, pos, now)
-	local tr = tracks[e]
-	if not tr then
-		tr = {}
-		tracks[e] = tr
-	end
-	table.insert(tr, { t = now, p = pos })
-	while #tr > 0 and now - tr[1].t > 0.3 do
-		table.remove(tr, 1)
-	end
-end
-
-local function velocityOf(e, hrp)
-	local tr = tracks[e]
-	if tr and #tr >= 2 then
-		local a, b = tr[1], tr[#tr]
-		local span = b.t - a.t
-		if span > 0.08 then
-			local v = (b.p - a.p) / span
-			if v.Magnitude < 250 then return v end -- ignore teleports
-		end
-	end
-	return hrp.AssemblyLinearVelocity
 end
 
 RunService:BindToRenderStep("DJHubAim", Enum.RenderPriority.Camera.Value + 1, function(dt)
@@ -1274,53 +924,37 @@ RunService:BindToRenderStep("DJHubAim", Enum.RenderPriority.Camera.Value + 1, fu
 		return
 	end
 
-	local e, part = getAimTarget()
-	if not e then
+	local plr, part = getAimTarget()
+	if not plr then
 		aimStatus.Text = "Aim: no target"
 		return
 	end
 
 	local pos = part.Position
-	local hrp = getHRP(e)
-	local leadText = ""
-	if hrp then
-		sampleTrack(e, hrp.Position, os.clock())
-		local t = state.aimPrediction
-		if state.aimProjSpeed > 0 then
-			t += (pos - camera.CFrame.Position).Magnitude / state.aimProjSpeed
-		end
-		if t > 0 then
-			local vel = velocityOf(e, hrp)
-			local lead = vel * t
-			local hum = charOf(e):FindFirstChildOfClass("Humanoid")
-			if hum and hum.FloorMaterial ~= Enum.Material.Air then
-				lead = Vector3.new(lead.X, 0, lead.Z) -- walking: lead sideways only
-			end
-			if lead.Magnitude > 60 then lead = lead.Unit * 60 end
-			pos += lead
-			leadText = string.format("  lead %.1f studs", lead.Magnitude)
-		end
+	local hrp = getHRP(plr)
+	if state.aimPrediction > 0 and hrp then
+		pos += hrp.AssemblyLinearVelocity * state.aimPrediction
 	end
 
 	local goal = CFrame.lookAt(camera.CFrame.Position, pos)
 	local alpha = math.clamp(state.aimSmooth * dt * 60, 0, 1)
 	camera.CFrame = camera.CFrame:Lerp(goal, alpha)
-	aimStatus.Text = "Aiming at: " .. nameOf(e) .. " (" .. state.aimPart .. ")" .. leadText
+	aimStatus.Text = "Aiming at: " .. plr.DisplayName .. " (" .. state.aimPart .. ")"
 end)
 
 ------------------------------------------------------------------
 -- SETTINGS TAB
 ------------------------------------------------------------------
-label(settingsPage, "Menu key: " .. state.menuKey.Name .. "   |   Fly key: " .. state.flyKey.Name
-	.. "   |   Aim key: " .. state.aimKey.Name,
+label(settingsPage, "Menu key: " .. state.menuKey.Name .. "   |   Fly key: " .. state.flyKey.Name .. "   |   Aim key: " .. state.aimKey.Name,
 	UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 22), 14)
 
-numberBox(settingsPage, "Custom fly speed (studs/sec)", state.speed, 5, 500,
+local customSpeed = numberBox(settingsPage, "Custom fly speed (studs/sec)", state.speed, 5, 500,
 	UDim2.new(0, 0, 0, 34), UDim2.fromOffset(330, 30), function(n)
 		state.speed = n
 		refreshSpeedButtons()
 	end)
 
+-- rebind keys: click, then press a key
 local function rebindButton(name, posY, stateKey)
 	local b
 	b = button(settingsPage, name .. ": " .. state[stateKey].Name, UDim2.new(0, 0, 0, posY), UDim2.fromOffset(330, 30))
@@ -1346,26 +980,6 @@ button(settingsPage, "Stop everything", UDim2.new(0, 0, 0, 188), UDim2.fromOffse
 	setAim(false)
 	state.returning = false
 	statusLabel.Text = "Stopped"
-end)
-
-label(settingsPage, "Animal name (attribute/value name, blank = auto-detect):",
-	UDim2.new(0, 0, 0, 226), UDim2.fromOffset(400, 18), 12)
-local speciesBox = make("TextBox", {
-	Text = state.speciesKey, PlaceholderText = "e.g. Animal", PlaceholderColor3 = Color3.fromRGB(150, 150, 150),
-	Position = UDim2.new(0, 0, 0, 246), Size = UDim2.fromOffset(330, 28),
-	BackgroundColor3 = PANEL, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham,
-	TextSize = 14, ClearTextOnFocus = false,
-}, settingsPage)
-corner(speciesBox, 6)
-speciesBox.FocusLost:Connect(function()
-	local s = (speciesBox.Text:gsub("^%s+", ""))
-	s = (s:gsub("%s+$", ""))
-	state.speciesKey = s
-	speciesBox.Text = s
-	refreshSpecies()
-	invalidateMembers()
-	refreshGroups()
-	refreshPlayers()
 end)
 
 ------------------------------------------------------------------
