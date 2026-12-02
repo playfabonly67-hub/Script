@@ -35,7 +35,9 @@ local state = {
 	lookAtTarget = true,
 	autoRetarget = true,
 	ignoreFriends = false,
-	mode = "player",       -- "player" or "group"
+	mode = "player",       -- "player", "group" or "clan"
+	clanQuery = "",        -- clan tag typed in the clan search box
+	animalsFolder = "Animals", -- name of the Workspace folder holding the animals
 	targetPlayer = nil,
 	targetTeam = nil,
 	lockedMember = nil,
@@ -315,6 +317,8 @@ local function updateStatus()
 	local text = "Target: none"
 	if state.mode == "player" and state.targetPlayer then
 		text = "Target: " .. state.targetPlayer.DisplayName
+	elseif state.mode == "clan" and state.clanQuery ~= "" then
+		text = "Clan: " .. state.clanQuery
 	elseif state.mode == "group" and state.targetTeam then
 		if state.lockedMember then
 			text = "Group: " .. state.targetTeam.Name .. " > " .. state.lockedMember.DisplayName
@@ -423,7 +427,133 @@ end)
 
 button(controls, "Clear target", POS, ROW, function()
 	state.targetPlayer, state.targetTeam, state.lockedMember = nil, nil, nil
+	state.clanQuery = ""
+	if state.mode == "clan" then state.mode = "player" end
 	updateStatus()
+end)
+
+-- CLAN SEARCH (logic) ---------------------------------------------
+-- Reads the ANIMAL's in-game name (name tags, attributes, string values, humanoid
+-- display name), not the Roblox display name. Case-insensitive, spaces ignored,
+-- and partial tags match ("fbt" = "FBT" = "F B T" = "[FBT] Wolf").
+local function normalize(s)
+	return string.lower((string.gsub(s or "", "%s+", "")))
+end
+
+local NAME_ATTRS = { "ClanName", "AnimalName", "PetName", "CustomName", "DisplayName", "Name", "Clan", "Tag" }
+
+local function gatherNames(model)
+	local names = {}
+	local owner = Players:GetPlayerFromCharacter(model)
+	local ownerName = owner and normalize(owner.Name)
+	local ownerDisplay = owner and normalize(owner.DisplayName)
+	local function add(s)
+		if typeof(s) ~= "string" or s == "" then return end
+		local n = normalize(s)
+		if n == "" or n == ownerName or n == ownerDisplay then return end -- skip Roblox names
+		names[n] = s
+	end
+	for _, a in ipairs(NAME_ATTRS) do add(model:GetAttribute(a)) end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum then add(hum.DisplayName) end
+	add(model.Name)
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextBox") then
+			add(d.Text)
+		elseif d:IsA("StringValue") then
+			add(d.Value)
+		end
+	end
+	if owner then
+		for _, a in ipairs(NAME_ATTRS) do add(owner:GetAttribute(a)) end
+		for _, d in ipairs(owner:GetDescendants()) do
+			if d:IsA("StringValue") then add(d.Value) end
+		end
+	end
+	return names
+end
+
+local animalIndex = {} -- { {model = Model, names = { [normalized] = original }} }
+
+local function buildIndex()
+	local models, seen = {}, {}
+	local function consider(m)
+		if m and m:IsA("Model") and not seen[m] and m ~= player.Character
+			and not (player.Character and m:IsDescendantOf(player.Character)) then
+			seen[m] = true
+			table.insert(models, m)
+		end
+	end
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Humanoid") then
+			consider(d.Parent)
+		elseif d:IsA("BillboardGui") then
+			consider(d:FindFirstAncestorOfClass("Model"))
+		end
+	end
+	local folder = workspace:FindFirstChild(state.animalsFolder)
+	if folder then
+		for _, m in ipairs(folder:GetChildren()) do consider(m) end
+	end
+	local idx = {}
+	for _, m in ipairs(models) do
+		table.insert(idx, { model = m, names = gatherNames(m) })
+	end
+	animalIndex = idx
+end
+
+local function modelMatches(entry, q)
+	for n, original in pairs(entry.names) do
+		if string.find(n, q, 1, true) then return original end
+	end
+	return nil
+end
+
+local function findClanTarget(tag)
+	local q = normalize(tag or state.clanQuery)
+	local myHRP = getHRP(player)
+	if q == "" or not myHRP then return nil end
+	local best, bestDist, bestName
+	for _, entry in ipairs(animalIndex) do
+		local m = entry.model
+		if m.Parent then
+			local matched = modelMatches(entry, q)
+			if matched then
+				local d = (m:GetPivot().Position - myHRP.Position).Magnitude
+				if not bestDist or d < bestDist then best, bestDist, bestName = m, d, matched end
+			end
+		end
+	end
+	return best, bestName
+end
+
+local function countClan(tag)
+	local q, n = normalize(tag), 0
+	if q == "" then return 0 end
+	for _, entry in ipairs(animalIndex) do
+		if entry.model.Parent and modelMatches(entry, q) then n += 1 end
+	end
+	return n
+end
+
+-- keep the index fresh while the clan feature is in use
+task.spawn(function()
+	while task.wait(1.5) do
+		if state.mode == "clan" or (clanListVisible and clanListVisible()) then
+			pcall(buildIndex)
+		end
+	end
+end)
+
+-- debug: prints every name found so you can see what the game calls animals
+button(controls, "Print animal names (F9)", POS, ROW, function()
+	buildIndex()
+	print("[DJ Hub] animals found: " .. #animalIndex)
+	for _, entry in ipairs(animalIndex) do
+		local list = {}
+		for _, original in pairs(entry.names) do table.insert(list, original) end
+		print(entry.model:GetFullName() .. "  ->  " .. table.concat(list, " | "))
+	end
 end)
 
 -- right: search + player / group lists
@@ -431,8 +561,9 @@ local listArea = make("Frame", {
 	Position = UDim2.new(0, 258, 0, 0), Size = UDim2.new(1, -258, 1, 0), BackgroundTransparency = 1,
 }, scriptsPage)
 
-local playersTabBtn = button(listArea, "Players", UDim2.new(0, 0, 0, 0), UDim2.new(0.5, -3, 0, 28))
-local groupsTabBtn = button(listArea, "Groups", UDim2.new(0.5, 3, 0, 0), UDim2.new(0.5, -3, 0, 28))
+local playersTabBtn = button(listArea, "Players", UDim2.new(0, 0, 0, 0), UDim2.new(1/3, -3, 0, 28))
+local groupsTabBtn = button(listArea, "Groups", UDim2.new(1/3, 0, 0, 0), UDim2.new(1/3, -3, 0, 28))
+local clansTabBtn = button(listArea, "Clans", UDim2.new(2/3, 0, 0, 0), UDim2.new(1/3, 0, 0, 28))
 
 local searchBox = make("TextBox", {
 	PlaceholderText = "Search players...", Text = "", Position = UDim2.new(0, 0, 0, 34),
@@ -453,17 +584,31 @@ local function newList()
 	make("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, l)
 	return l
 end
-local playerList, groupList = newList(), newList()
+local playerList, groupList, clanList = newList(), newList(), newList()
+
+local clanAddBox = make("TextBox", {
+	PlaceholderText = "Add clans (e.g. FBT, abc) + Enter", Text = "", Position = UDim2.new(0, 0, 0, 34),
+	Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = PANEL, TextColor3 = Color3.new(1, 1, 1),
+	PlaceholderColor3 = Color3.fromRGB(150, 150, 150), Font = Enum.Font.Gotham, TextSize = 13,
+	ClearTextOnFocus = false,
+}, listArea)
+corner(clanAddBox, 6)
+
+function clanListVisible() return clanList.Visible end
 
 local function showList(which)
 	playerList.Visible = (which == "player")
 	groupList.Visible = (which == "group")
+	clanList.Visible = (which == "clan")
 	searchBox.Visible = (which == "player")
+	clanAddBox.Visible = (which == "clan")
 	playersTabBtn.BackgroundColor3 = (which == "player") and ACCENT or PANEL
 	groupsTabBtn.BackgroundColor3 = (which == "group") and ACCENT or PANEL
+	clansTabBtn.BackgroundColor3 = (which == "clan") and ACCENT or PANEL
 end
 playersTabBtn.MouseButton1Click:Connect(function() showList("player") end)
 groupsTabBtn.MouseButton1Click:Connect(function() showList("group") end)
+clansTabBtn.MouseButton1Click:Connect(function() showList("clan") end)
 showList("player")
 
 local function clearList(list)
@@ -472,7 +617,7 @@ local function clearList(list)
 	end
 end
 
-local refreshPlayers, refreshGroups
+local refreshPlayers, refreshGroups, refreshClans
 
 function refreshPlayers()
 	clearList(playerList)
@@ -546,11 +691,87 @@ Players.PlayerRemoving:Connect(function(p)
 end)
 task.spawn(function()
 	while task.wait(2) do
-		if main.Visible then refreshPlayers(); refreshGroups() end
+		if main.Visible then refreshPlayers(); refreshGroups(); if refreshClans then refreshClans() end end
 	end
 end)
 refreshPlayers()
 refreshGroups()
+
+-- CLANS LIST (add tags, click one to fly to the nearest animal with that tag)
+state.clans = {}
+
+local function selectClan(tag)
+	buildIndex()
+	local animal = findClanTarget(tag)
+	if not animal then
+		statusLabel.Text = "No animal found for: " .. tag
+		return
+	end
+	state.mode, state.clanQuery = "clan", tag
+	state.targetPlayer, state.targetTeam, state.lockedMember = nil, nil, nil
+	updateStatus()
+	setFly(true) -- smooth fly at your chosen speed
+	refreshClans()
+end
+
+function refreshClans()
+	clearList(clanList)
+	if #state.clans == 0 then
+		make("TextButton", {
+			Text = "No clans yet - type one above", Size = UDim2.new(1, -4, 0, 28),
+			BackgroundTransparency = 1, TextColor3 = Color3.fromRGB(180, 180, 180),
+			Font = Enum.Font.Gotham, TextSize = 13, AutoButtonColor = false,
+		}, clanList)
+		return
+	end
+	for _, tag in ipairs(state.clans) do
+		local b = make("TextButton", {
+			Text = tag .. "  (" .. countClan(tag) .. " found)",
+			Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = BG,
+			TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamMedium, TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, clanList)
+		corner(b, 6)
+		make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, b)
+		if state.mode == "clan" and normalize(state.clanQuery) == normalize(tag) then
+			b.BackgroundColor3 = ACCENT
+		end
+		b.MouseButton1Click:Connect(function() selectClan(tag) end)
+		local x = make("TextButton", {
+			Text = "X", Size = UDim2.fromOffset(22, 22), Position = UDim2.new(1, -26, 0, 3),
+			BackgroundColor3 = Color3.fromRGB(200, 50, 90), TextColor3 = Color3.new(1, 1, 1),
+			Font = Enum.Font.GothamBold, TextSize = 12,
+		}, b)
+		corner(x, 5)
+		x.MouseButton1Click:Connect(function()
+			for i, t in ipairs(state.clans) do
+				if normalize(t) == normalize(tag) then table.remove(state.clans, i) break end
+			end
+			if state.mode == "clan" and normalize(state.clanQuery) == normalize(tag) then
+				state.mode, state.clanQuery = "player", ""
+				updateStatus()
+			end
+			refreshClans()
+		end)
+	end
+end
+
+clanAddBox.FocusLost:Connect(function(enterPressed)
+	if not enterPressed then return end
+	for tag in string.gmatch(clanAddBox.Text, "[^,\n]+") do
+		tag = string.gsub(tag, "^%s+", "")
+		tag = string.gsub(tag, "%s+$", "")
+		local dupe = false
+		for _, t in ipairs(state.clans) do
+			if normalize(t) == normalize(tag) then dupe = true end
+		end
+		if tag ~= "" and not dupe then table.insert(state.clans, tag) end
+	end
+	clanAddBox.Text = ""
+	buildIndex()
+	refreshClans()
+end)
+refreshClans()
 
 ------------------------------------------------------------------
 -- FLY-TO / FOLLOW LOGIC
@@ -620,17 +841,24 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 
 	if not state.flyEnabled then return end
-	local target = resolveTarget()
-	if not target then return end
-
-	local tHRP = getHRP(target)
-	local tpos = tHRP.Position
+	local tpos, tlook
+	if state.mode == "clan" then
+		local animal = findClanTarget()
+		if not animal then return end
+		local cf = animal:GetPivot()
+		tpos, tlook = cf.Position, cf.LookVector
+	else
+		local target = resolveTarget()
+		if not target then return end
+		local tHRP = getHRP(target)
+		tpos, tlook = tHRP.Position, tHRP.CFrame.LookVector
+	end
 	local goal
 
 	if state.followMode == "Above" then
 		goal = tpos + Vector3.new(0, state.height, 0)
 	elseif state.followMode == "Behind" then
-		goal = tpos - tHRP.CFrame.LookVector * state.behindDistance + Vector3.new(0, state.height, 0)
+		goal = tpos - tlook * state.behindDistance + Vector3.new(0, state.height, 0)
 	else -- Orbit
 		orbitAngle = (orbitAngle + state.orbitSpeed * dt) % (math.pi * 2)
 		goal = tpos + Vector3.new(math.cos(orbitAngle) * state.orbitRadius, state.height,
